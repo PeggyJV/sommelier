@@ -18,8 +18,12 @@ What it changes, and why each change is required:
     of bonded tokens and panic on a mismatch, so inflating stake alone will not
     boot.
 
-  * delegator_shares and the matching self-delegation move with it, so the
-    validator's shares stay consistent with its tokens.
+  * delegator_shares and the matching self-delegation grow by the SAME number
+    of shares, computed at the validator's existing tokens/shares exchange rate.
+    The validator's delegator_shares is the sum of ALL delegations' shares, so
+    it must be incremented, never overwritten: other delegators keep their
+    shares, and the invariant sum(delegation.shares) == validator.delegator_shares
+    must hold or later unbond/redelegate/reward paths misbehave.
 
   * last_validator_powers / last_total_power are updated, since they seed the
     initial CometBFT validator set.
@@ -53,8 +57,20 @@ Find the module account addresses for a given chain with:
 import argparse
 import json
 import sys
+from decimal import ROUND_DOWN, Decimal, localcontext
 
 POWER_REDUCTION = 1_000_000
+DEC_QUANT = Decimal("1e-18")  # sdk.Dec has 18 decimal places
+
+
+def dec(s: str) -> Decimal:
+    with localcontext() as ctx:
+        ctx.prec = 80
+        return Decimal(s)
+
+
+def fmt_dec(x: Decimal) -> str:
+    return f"{x:.18f}"
 
 
 def find_module_account(genesis: dict, name: str) -> str:
@@ -72,6 +88,22 @@ def bump_usomm(coins: list, delta: int, what: str) -> None:
     raise SystemExit(f"no usomm entry in {what}; cannot keep the books balanced")
 
 
+def delegation_shares_sum(st: dict, valoper: str) -> Decimal:
+    with localcontext() as ctx:
+        ctx.prec = 80
+        return sum((Decimal(d["shares"]) for d in st["delegations"]
+                    if d["validator_address"] == valoper), Decimal(0))
+
+
+def check_shares_invariant(st: dict, validator: dict, when: str) -> None:
+    total = delegation_shares_sum(st, validator["operator_address"])
+    declared = dec(validator["delegator_shares"])
+    if total != declared:
+        raise SystemExit(
+            f"shares invariant broken {when}: sum(delegations)={total} "
+            f"!= validator.delegator_shares={declared}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("src")
@@ -85,7 +117,11 @@ def main() -> None:
     ap.add_argument("--min-deposit", default="1000000", help="usomm")
     args = ap.parse_args()
 
-    g = json.load(open(args.src))
+    if args.share <= 0:
+        raise SystemExit("--share must be positive")
+
+    with open(args.src) as f:
+        g = json.load(f)
     g["chain_id"] = args.chain_id
 
     st = g["app_state"]["staking"]
@@ -96,7 +132,15 @@ def main() -> None:
     except StopIteration:
         raise SystemExit(f"validator {args.valoper} not present in the export")
 
+    # delta is credited to bonded_tokens_pool below; that is only correct if our
+    # existing tokens already live there.
+    if ours["status"] != "BOND_STATUS_BONDED" or ours.get("jailed"):
+        raise SystemExit("validator must already be bonded and not jailed in the export")
+
     old_tokens = int(ours["tokens"])
+    if old_tokens <= 0:
+        raise SystemExit("validator has zero tokens; cannot derive the tokens/shares rate")
+
     others = sum(int(v["tokens"]) for v in vals
                  if v["status"] == "BOND_STATUS_BONDED" and v["operator_address"] != args.valoper)
     if others == 0:
@@ -107,18 +151,28 @@ def main() -> None:
     if delta <= 0:
         raise SystemExit("validator already dominant; refusing to shrink stake")
 
-    ours["tokens"] = str(new_tokens)
-    ours["delegator_shares"] = f"{new_tokens}.000000000000000000"
-    ours["jailed"] = False
-    ours["status"] = "BOND_STATUS_BONDED"
+    # The export must already be consistent, otherwise we cannot tell our own
+    # mistakes from pre-existing ones.
+    check_shares_invariant(st, ours, "in the input export")
 
-    # Shares must track tokens, or the validator's delegation is inconsistent.
     try:
         d = next(x for x in st["delegations"]
                  if x["validator_address"] == args.valoper and x["delegator_address"] == args.delegator)
     except StopIteration:
         raise SystemExit(f"no self-delegation from {args.delegator} to {args.valoper}")
-    d["shares"] = f"{new_tokens}.000000000000000000"
+
+    # Mint new shares at the existing exchange rate and give them to the
+    # self-delegation. Other delegators' shares are untouched.
+    with localcontext() as ctx:
+        ctx.prec = 80
+        old_shares = Decimal(ours["delegator_shares"])
+        add_shares = (Decimal(delta) * old_shares / Decimal(old_tokens)).quantize(
+            DEC_QUANT, rounding=ROUND_DOWN)
+        ours["delegator_shares"] = fmt_dec(old_shares + add_shares)
+        d["shares"] = fmt_dec(Decimal(d["shares"]) + add_shares)
+    ours["tokens"] = str(new_tokens)
+
+    check_shares_invariant(st, ours, "after surgery")
 
     # These seed the initial CometBFT validator set.
     new_power = new_tokens // POWER_REDUCTION
@@ -152,7 +206,8 @@ def main() -> None:
     # The comet set comes from staking InitGenesis; a stale list only conflicts.
     g["validators"] = []
 
-    json.dump(g, open(args.dst, "w"))
+    with open(args.dst, "w") as f:
+        json.dump(g, f)
 
     pct = 100 * new_tokens // (new_tokens + others)
     print(f"chain-id       : {args.chain_id}", file=sys.stderr)
@@ -160,6 +215,7 @@ def main() -> None:
     print(f"other bonded   : {others}", file=sys.stderr)
     print(f"our new tokens : {new_tokens}  ({pct}% of bonded power)", file=sys.stderr)
     print(f"delta applied  : {delta} (to bonded pool and supply)", file=sys.stderr)
+    print(f"shares added   : {add_shares}", file=sys.stderr)
     print(f"new power      : {new_power}  last_total_power={st['last_total_power']}", file=sys.stderr)
     if pct < 67:
         print("WARNING: below 2/3; the chain will not commit blocks alone", file=sys.stderr)
